@@ -228,7 +228,7 @@ def kym(settings):
             window = text[max(0, m.start() - 600): m.end() + 600]
             img = re.search(r'(?:data-src|src)="(https://i\.kym-cdn\.com/[^"]+)"', window)
             title = re.search(r'(?:alt|title)="([^"]{3,120})"', window)
-            name = re.sub(r"\s*(meme and image example|meme example image|image example|meme example|image from the)\.?\s*$", "",
+            name = re.sub(r"\s*(meme and image examples?|meme examples? image|image examples?|meme examples?|image and|term and|image from the)\.?\s*$", "",
                           title.group(1), flags=re.I).strip() if title else ""
             out.append(item("kym", slug, name or slug.replace("-", " ").title(),
                             f"https://knowyourmeme.com/memes/{slug}", None, img.group(1) if img else None,
