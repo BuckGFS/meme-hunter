@@ -19,7 +19,7 @@ from items where not clustered and last_seen > now() - interval '3 days' order b
 Group items that refer to the same meme, viral character, catchphrase, sound, challenge, format, or internet phenomenon (lore, mysteries, absurd, surreal or brainrot humor, gaming memes).
 - Attach items to an existing trend when they clearly refer to it.
 - Leave out ordinary news, politics, sports results, celebrity gossip, product launches, generic jokes and anything you can't place. Leaving items out is fine.
-- A single item can start a trend if it looks like a distinctive emerging meme.
+- A single item can start a trend if it looks like a distinctive emerging meme. Small, unfamiliar items matter most: Meme Hunter is looking for memes before they're popular.
 
 For each NEW trend (name = the short name people search for; slug = lowercase name with non-alphanumerics replaced by `-`; category is one of: character, phrase/sound, format/challenge, viral clip, phenomenon/lore, visual style, brainrot/absurdist, game/gaming meme, other):
 
@@ -84,7 +84,12 @@ For each trend:
    - **competition:** 100 = no Roblox games; low if strong popular games exist; give back points when existing games are weak
    - **confidence:** how solid the evidence is
 4. Write THREE distinct concepts built on the meme's actual characters, lore, sounds or situations, not a generic simulator with a skin. Each should be buildable in 1-3 weeks. Recommend one.
-5. Never invent numbers, dates or links. Unknown = say so / empty string. `verified` is true only if a source you saw states the date.
+5. Rate `lifecycle.stage` honestly by how well known it already is. It caps the freshness score, and Meme Hunter's goal is finds before everyone else:
+   - **niche:** few creators, no Know Your Meme entry and no explainer videos yet
+   - **rising:** spreading; a KYM submission or the first explainers exist
+   - **mainstream:** a KYM editorial or confirmed entry, press coverage, big creators covering it, or Roblox games already riding it
+   - **peaked / fading:** past its high
+6. Never invent numbers, dates or links. Unknown = say so / empty string. `verified` is true only if a source you saw states the date.
 
 The report must be JSON with exactly these keys (strings unless noted):
 
@@ -137,10 +142,8 @@ update trends set report = $mh${...json...}$mh$::jsonb, summary = $mh$...$mh$, c
 
 ```sql
 insert into analyst_runs (grouped_items, new_trends, reports, note) values (<n>, <n>, <n>, $mh$short summary$mh$);
-select value->>0 from settings where key = 'github_repo';
 ```
 
-If that returns `owner/repo`, start a scan so scores and Discord alerts update right away:
-`gh api -X POST repos/<owner/repo>/actions/workflows/scan.yml/dispatches -f ref=main`. If it fails, skip it; the next scheduled scan picks the reports up within 4 hours.
+The next GitHub scan (within 4 hours) turns the reports into scores and sends Discord alerts.
 
 End with a short summary: items grouped, new trends, reports written (name + one line each).

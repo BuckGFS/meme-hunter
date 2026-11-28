@@ -133,7 +133,12 @@ def reddit_search(term):
 
 
 # ---------- YouTube (Data API v3; search = 100 quota units, videos = 1) ----------
-def youtube_search(queries, days=4, per_query=25):
+def is_outlier(views, subs, min_views=5000, ratio=3):
+    """Early signal: a video far outperforming its channel's size. Hidden subscriber counts don't qualify."""
+    return subs is not None and views >= min_views and views >= ratio * max(subs, 1000)
+
+
+def youtube_search(queries, days=4, per_query=25, outliers_only=False):
     key = os.getenv("YOUTUBE_API_KEY")
     if not key:
         raise Skip("YOUTUBE_API_KEY not set")
@@ -145,24 +150,36 @@ def youtube_search(queries, days=4, per_query=25):
             maxResults=per_query, regionCode="US", relevanceLanguage="en", key=key)).json()
         for it in r.get("items", []):
             found[it["id"]["videoId"]] = q
-    out, ids = [], list(found)
+    videos, ids = [], list(found)
     for i in range(0, len(ids), 50):
-        r = get("https://www.googleapis.com/youtube/v3/videos",
-                params=dict(part="snippet,statistics", id=",".join(ids[i:i + 50]), key=key)).json()
-        for v in r.get("items", []):
-            s, st = v["snippet"], v.get("statistics", {})
-            t = datetime.fromisoformat(s["publishedAt"].replace("Z", "+00:00"))
-            views = int(st.get("viewCount", 0))
-            out.append(item("youtube", v["id"], s["title"], f"https://www.youtube.com/watch?v={v['id']}", t,
-                            (s.get("thumbnails", {}).get("high") or {}).get("url"),
-                            views=views, likes=int(st.get("likeCount", 0)), comments=int(st.get("commentCount", 0)),
-                            channel=s.get("channelTitle"), query=found[v["id"]],
-                            velocity=round(views / hours_since(t), 1)))
+        videos += get("https://www.googleapis.com/youtube/v3/videos",
+                      params=dict(part="snippet,statistics", id=",".join(ids[i:i + 50]), key=key)).json().get("items", [])
+    chans = list({v["snippet"]["channelId"] for v in videos})
+    subs = {}
+    for i in range(0, len(chans), 50):  # 1 quota unit per 50 channels
+        for c in get("https://www.googleapis.com/youtube/v3/channels",
+                     params=dict(part="statistics", id=",".join(chans[i:i + 50]), key=key)).json().get("items", []):
+            st = c.get("statistics", {})
+            subs[c["id"]] = None if st.get("hiddenSubscriberCount") else int(st.get("subscriberCount", 0))
+    out = []
+    for v in videos:
+        s, st = v["snippet"], v.get("statistics", {})
+        t = datetime.fromisoformat(s["publishedAt"].replace("Z", "+00:00"))
+        views, sub = int(st.get("viewCount", 0)), subs.get(s["channelId"])
+        if outliers_only and not is_outlier(views, sub):
+            continue
+        out.append(item("youtube", v["id"], s["title"], f"https://www.youtube.com/watch?v={v['id']}", t,
+                        (s.get("thumbnails", {}).get("high") or {}).get("url"),
+                        views=views, likes=int(st.get("likeCount", 0)), comments=int(st.get("commentCount", 0)),
+                        channel=s.get("channelTitle"), channel_subs=sub, query=found[v["id"]],
+                        outlier=round(views / max(sub, 1000), 1) if sub is not None else None,
+                        velocity=round(views / hours_since(t), 1)))
     return out
 
 
 def youtube(settings):
-    return youtube_search(settings["youtube_queries"])
+    """Discovery: last 2 days, 50 per query, keep only small-channel breakouts (not what's already big)."""
+    return youtube_search(settings["youtube_queries"], days=2, per_query=50, outliers_only=True)
 
 
 # ---------- Google Trends (public "Trending now" RSS; no official API) ----------
@@ -194,9 +211,15 @@ _KYM_SKIP = {"submissions", "popular", "trending", "researching", "confirmed", "
 
 
 def kym(settings):
+    """Newest submissions only (pages 1-2): memes just being documented, not the homepage's already-popular picks."""
     out, seen = [], set()
-    for page in ("https://knowyourmeme.com/memes/submissions", "https://knowyourmeme.com/"):
-        text = get(page).text
+    for n, page in enumerate(("https://knowyourmeme.com/memes/submissions", "https://knowyourmeme.com/memes/submissions/page/2")):
+        try:
+            text = get(page).text
+        except requests.HTTPError:
+            if n == 0:
+                raise
+            break
         for m in re.finditer(r'href="/memes/([a-z0-9][a-z0-9\-]+)"', text):
             slug = m.group(1)
             if slug in seen or slug in _KYM_SKIP:
@@ -209,7 +232,7 @@ def kym(settings):
                           title.group(1), flags=re.I).strip() if title else ""
             out.append(item("kym", slug, name or slug.replace("-", " ").title(),
                             f"https://knowyourmeme.com/memes/{slug}", None, img.group(1) if img else None,
-                            listing="new" if "submissions" in page else "homepage"))
+                            listing="new submission"))
         time.sleep(2)
     return out
 

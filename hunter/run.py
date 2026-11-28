@@ -146,6 +146,11 @@ def finalize(t, m, roblox):
     days = score.days_since(trend_upd.get("breakout_date") or t.get("breakout_date"))
     sc["freshness"] = dict(value=score.freshness(days), kind="measured",
                            reason=f"{days} days since breakout ({(trend_upd.get('breakout_basis') or t.get('breakout_basis') or '')[:80]})")
+    stage = ((rep or {}).get("lifecycle") or {}).get("stage", "unknown")
+    cap = score.AWARENESS_CAP.get(stage, 100)
+    if sc["freshness"]["value"] > cap:  # young but already widely known isn't early
+        sc["freshness"] = dict(value=cap, kind="measured, capped by awareness",
+                               reason=sc["freshness"]["reason"] + f"; capped at {cap} because the analyst rates it '{stage}' (already widely known)")
     snaps = [(datetime.fromisoformat(s["taken_at"]), s["engagement"]) for s in m["snaps"]] + [(utcnow(), m["engagement"])]
     mv, ratio, signals = score.momentum(snaps, m["wiki"])
     sc["momentum"] = dict(value=mv, kind="measured", reason="; ".join(signals))

@@ -26,6 +26,10 @@ def freshness(days):
     return 5
 
 
+# How well known it already is (analyst's lifecycle stage) caps freshness: young but already-everywhere isn't early.
+AWARENESS_CAP = {"niche": 100, "rising": 75, "mainstream": 35, "peaked": 15, "fading": 10, "unknown": 100}
+
+
 def ratio_score(r):
     """Growth ratio -> 0..100. 1x=50, 2x=75, 4x+=100, 0.5x=25."""
     return clamp(50 + 25 * math.log2(max(r, 1e-3)))
@@ -98,6 +102,7 @@ if __name__ == "__main__":
     from datetime import timedelta
     assert sum(WEIGHTS.values()) == 100
     assert freshness(2) == 100 and freshness(14) == 67 and freshness(30) == 35 and freshness(400) == 5
+    assert min(freshness(2), AWARENESS_CAP["mainstream"]) == 35 and AWARENESS_CAP["niche"] == 100
     assert ratio_score(1) == 50 and ratio_score(2) == 75 and ratio_score(4) == 100 and ratio_score(0.5) == 25
     t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
     s, r, _ = momentum([(t0, 99), (t0 + timedelta(hours=24), 399)], [])

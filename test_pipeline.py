@@ -100,7 +100,7 @@ def analyst_reports(t):
         "is_meme": True, "name": t["name"], "summary": "test meme", "category": "character",
         "origin": {"date": "", "basis": "", "verified": False},
         "breakout": {"date": str((now - timedelta(days=2)).date()), "basis": "test", "verified": False},
-        "platforms": ["reddit", "youtube"], "lifecycle": {"stage": "rising", "cross_platform": True, "variations_exist": True, "creators_adopting": False, "note": ""},
+        "platforms": ["reddit", "youtube"], "lifecycle": {"stage": "niche", "cross_platform": True, "variations_exist": True, "creators_adopting": False, "note": ""},
         "scores": {"game_potential": s(90), "playability": s(85), "viral": s(90), "monetization": s(70), "competition": s(80), "confidence": s(95)},
         "playability_analysis": "", "competition_analysis": {"summary": "", "execution_gap": "", "known_games": []},
         "genres": ["obby"], "concepts": [], "recommended": {"title": "Escape Grimace Lad", "why": ""},
