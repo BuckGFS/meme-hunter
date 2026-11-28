@@ -78,7 +78,9 @@ def setup():
     src.wiki_daily = lambda title, days=60: []
     src.roblox_games = lambda terms: [dict(name="Grimace Lad Obby", url="u", visits=1200, playing=3, name_match=True)]
 
-    run.requests.post = lambda url, json=None, timeout=None: sent.append(json["content"])
+    class Ok:  # what Discord returns for a successful webhook post
+        ok, status_code, text = True, 204, ""
+    run.requests.post = lambda url, json=None, timeout=None: (sent.append(json["content"]), Ok())[1]
 
 
 def analyst_groups():  # what the analyst session does via SQL

@@ -217,10 +217,16 @@ def alert(t, cfg, prev_status):
                f"- Competition: {comp}\n"
                f"- Best concept: {rec.get('title', '-')}\n"
                f"- Recommendation: Investigate immediately.\n{link}")
-        db("PATCH", "trends", {"id": f"eq.{t['id']}"}, {"alerted_at": iso(utcnow())}, prefer="return=minimal")
     if msg:
-        requests.post(hook, json={"content": msg[:1900]}, timeout=15)
-        log(f"alert sent: {t['name']}")
+        try:
+            r = requests.post(hook, json={"content": msg[:1900]}, timeout=15)
+            ok, note = r.ok, f"HTTP {r.status_code} for {t['name']}" + ("" if r.ok else f": {r.text[:200]}")
+        except requests.RequestException as e:
+            ok, note = False, f"{t['name']}: {e}"[:300]
+        db("POST", "source_runs", body={"source": "discord", "ok": ok, "items": 1, "note": note}, prefer="return=minimal")
+        if ok and not t.get("alerted_at"):  # only mark alerted once Discord accepted it, so failures retry next scan
+            db("PATCH", "trends", {"id": f"eq.{t['id']}"}, {"alerted_at": iso(utcnow())}, prefer="return=minimal")
+        log(f"alert {'sent' if ok else 'FAILED'}: {note}")
 
 
 # ---------------- dashboard requests ----------------
@@ -257,6 +263,7 @@ def main():
             measured.append((priority(m) + (100 if t["status"] == "requested" else 0), t, m))
     measured.sort(key=lambda x: -x[0])
     # cross-platform spread + Roblox checks for the top trends only (API quotas)
+    rb_ok, rb_err = 0, None
     for rank, (_, t, m) in enumerate(measured):
         roblox = None
         if rank < 25:
@@ -265,12 +272,17 @@ def main():
                 m = measure(t)
             try:
                 roblox = src.roblox_games(t["keywords"] or [t["name"]])
+                rb_ok += 1
             except Exception as e:
+                rb_err = rb_err or f"{t['name']}: {e}"
                 log(f"  roblox search failed for {t['name']}: {e}")
         prev = t["status"]
         t = finalize(t, m, roblox)
         if t.get("report"):
             alert(t, settings["alerts"], prev)
+    if rb_ok or rb_err:  # shows in the dashboard's source chips like the collectors
+        db("POST", "source_runs", body={"source": "roblox", "ok": rb_ok > 0, "items": rb_ok,
+                                        "note": (rb_err or "")[:300] or None}, prefer="return=minimal")
     unclustered = db("GET", "items", {"select": "id", "clustered": "is.false", "limit": "1000"})
     log(f"done: {len(measured)} trends measured; {len(unclustered)} new items waiting for grouping by the analyst session")
 
