@@ -108,15 +108,23 @@ def _reddit_posts(path, params):
 
 
 def reddit(settings):
-    out = []
+    """Skips listings Reddit refuses (private sub, rate limit) and keeps going; fails only if every one failed."""
+    out, last_err, rate_limited = [], None, 0
     for sub in settings["reddit_subs"]:
         for listing, extra in (("rising", {}), ("top", {"t": "day"})):
             try:
                 out += _reddit_posts(f"/r/{sub}/{listing}", extra)
             except requests.HTTPError as e:
-                if e.response.status_code in (403, 404):  # private/banned sub - skip it, keep going
-                    continue
-                raise
+                if e.response.status_code not in (403, 404, 429):
+                    raise
+                last_err = e
+                if e.response.status_code == 429:
+                    rate_limited += 1
+                    if rate_limited >= 4:  # Reddit is throttling this IP hard - stop, keep what we have
+                        return out if out else (_ for _ in ()).throw(e)
+                    time.sleep(15)
+    if not out and last_err:
+        raise last_err
     return out
 
 
