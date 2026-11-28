@@ -52,9 +52,43 @@ def _reddit():
     return "https://oauth.reddit.com", _reddit_auth, ""
 
 
+_json_blocked = False  # set once Reddit refuses the keyless JSON endpoint; RSS is used from then on
+
+
+def _parse_reddit_rss(xml_bytes):
+    """Reddit Atom feed -> items. No vote counts in RSS, so these items only count as mentions."""
+    out = []
+    for e in ET.fromstring(xml_bytes):
+        if e.tag.split("}")[-1] != "entry":
+            continue
+        f = {c.tag.split("}")[-1]: c for c in e}
+        when = f.get("published") if f.get("published") is not None else f.get("updated")
+        out.append(item("reddit", (f["id"].text or "").removeprefix("t3_"), f["title"].text or "", f["link"].get("href"),
+                        datetime.fromisoformat(when.text) if when is not None else None,
+                        f["thumbnail"].get("url") if "thumbnail" in f else None,
+                        subreddit=f["category"].get("term") if "category" in f else None, via="rss"))
+    return out
+
+
+def _reddit_rss(path, params):
+    r = get(f"https://www.reddit.com{path}.rss", params={k: v for k, v in params.items() if k in ("t", "q", "sort")})
+    time.sleep(2.5)
+    return _parse_reddit_rss(r.content)
+
+
 def _reddit_posts(path, params):
+    global _json_blocked
     base, h, ext = _reddit()
-    data = get(f"{base}{path}{ext}", headers=h, params={"limit": 50, "raw_json": 1, **params}).json()
+    if ext and _json_blocked:
+        return _reddit_rss(path, params)
+    try:
+        data = get(f"{base}{path}{ext}", headers=h, params={"limit": 50, "raw_json": 1, **params}).json()
+    except requests.HTTPError as e:
+        if not ext or e.response.status_code not in (403, 429):
+            raise
+        out = _reddit_rss(path, params)  # raises too if the sub itself is private/banned
+        _json_blocked = True
+        return out
     out = []
     for c in data["data"]["children"]:
         d = c["data"]
@@ -252,7 +286,7 @@ def engagement(it):
     """One comparable number per item. ponytail: hand-tuned unit weights; only ratios over time matter."""
     m = it.get("metrics", {})
     return (m.get("score", 0) + 2 * m.get("comments", 0) + m.get("views", 0) / 100 + m.get("likes", 0)
-            + m.get("search_volume", 0) / 10 + (20 if it["source"] == "kym" else 0))
+            + m.get("search_volume", 0) / 10 + (20 if it["source"] == "kym" else 0) + (10 if m.get("via") == "rss" else 0))
 
 
 if __name__ == "__main__":  # offline self-check of parsers that don't need the network
@@ -260,4 +294,11 @@ if __name__ == "__main__":  # offline self-check of parsers that don't need the 
     assert engagement({"source": "youtube", "metrics": {"views": 1000, "likes": 5}}) == 15
     i = item("x", 1, "a &amp; b", "u", now(), None, score=3, nothing=None)
     assert i["title"] == "a & b" and "nothing" not in i["metrics"]
+    rss = b'''<feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/"><title>rising</title>
+      <entry><category term="memes" label="r/memes"/><id>t3_abc123</id><link href="https://www.reddit.com/r/memes/comments/abc123/x/"/>
+      <updated>2026-11-28T10:00:00+00:00</updated><published>2026-11-28T09:00:00+00:00</published><title>Grimace Lad is back</title>
+      <media:thumbnail url="https://b.thumbs.redditmedia.com/x.jpg"/></entry></feed>'''
+    (r,) = _parse_reddit_rss(rss)
+    assert r["external_id"] == "abc123" and r["title"] == "Grimace Lad is back" and r["metrics"] == {"subreddit": "memes", "via": "rss"}
+    assert r["posted_at"].startswith("2026-11-28T09") and r["thumbnail"].endswith("x.jpg") and engagement(r) == 10
     print("sources ok")
