@@ -69,11 +69,18 @@ create table requests (
 create table settings (key text primary key, value jsonb not null);
 insert into settings values
  ('alerts', '{"min_score":80,"max_days_since_breakout":14,"max_competition_level":"medium","enabled":true}'),
- ('ai', '{"model":"claude-opus-5-5","daily_budget_usd":3,"max_analyses_per_run":6}'),
+ ('analyst', '{"max_reports_per_session":6}'),
  ('reddit_subs', '["MemeEconomy","OutOfTheLoop","memes","dankmemes","shitposting","okbuddyretard","comedyheaven","TikTokCringe","youtubehaiku","GenZ","teenagers","roblox","InternetMysteries","brainrot"]'),
  ('youtube_queries', '["new meme","brainrot","viral trend explained","what is this meme","tiktok trend"]');
+-- optional: insert into settings values ('github_repo', '"owner/repo"');  -- lets the analyst trigger a scan when done
 
-create table ai_spend (day date primary key, usd numeric not null default 0);
+-- analyst session hand-off (see ANALYST.md)
+alter table trends add column needs_analysis boolean not null default false,
+                   add column priority real,
+                   add column evidence text;
+create index on trends (priority desc) where needs_analysis;
+create table analyst_runs (id bigserial primary key, ran_at timestamptz not null default now(),
+  grouped_items int, new_trends int, reports int, note text);
 
 create table allowed_users (email text primary key);
 
@@ -86,7 +93,7 @@ grant usage on schema private to authenticated;
 grant execute on function private.is_allowed() to authenticated;
 
 do $$ declare t text; begin
-  foreach t in array array['trends','items','trend_snapshots','source_runs','requests','settings','ai_spend','allowed_users'] loop
+  foreach t in array array['trends','items','trend_snapshots','source_runs','requests','settings','analyst_runs','allowed_users'] loop
     execute format('alter table %I enable row level security', t);
     execute format('create policy read_%1$s on %1$I for select to authenticated using (private.is_allowed())', t);
   end loop;

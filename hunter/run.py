@@ -1,9 +1,11 @@
-"""One Meme Hunter scan. Run: python -m hunter.run   (GitHub Actions runs it on a schedule)."""
-import json, math, os, re, sys, traceback
+"""One Meme Hunter scan (no AI). Run: python -m hunter.run   (GitHub Actions runs it every 4 hours).
+Collects, measures, checks Roblox, scores trends that have a report, queues trends for the Claude analyst
+session (see ANALYST.md), and sends Discord alerts."""
+import json, math, os, re, sys
 from datetime import datetime, timezone, timedelta
 import requests
 
-from . import sources as src, score, ai
+from . import sources as src, score
 
 SB = os.environ.get("SUPABASE_URL", "").rstrip("/") + "/rest/v1"
 KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")
@@ -36,19 +38,9 @@ def utcnow():
     return datetime.now(timezone.utc)
 
 
-# ---------------- settings & budget ----------------
+# ---------------- settings ----------------
 def load_settings():
     return {r["key"]: r["value"] for r in db("GET", "settings", {"select": "*"})}
-
-
-def spent_today():
-    rows = db("GET", "ai_spend", {"day": f"eq.{utcnow().date()}"})
-    return float(rows[0]["usd"]) if rows else 0.0
-
-
-def record_spend(before_today):
-    db("POST", "ai_spend", body={"day": str(utcnow().date()), "usd": round(before_today + ai.spent, 4)},
-       params={"on_conflict": "day"}, prefer="resolution=merge-duplicates")
 
 
 # ---------------- collection ----------------
@@ -73,35 +65,9 @@ def collect(settings):
             log(f"{name}: FAILED {e}")
 
 
-# ---------------- clustering ----------------
+# ---------------- trends ----------------
 def active_trends():
     return db("GET", "trends", {"select": "*", "status": "neq.dead", "order": "updated_at.desc", "limit": "400"})
-
-
-def cluster(model):
-    since = iso(utcnow() - timedelta(days=3))
-    items = db("GET", "items", {"select": "id,source,title,metrics", "clustered": "is.false", "last_seen": f"gte.{since}",
-                                "order": "last_seen.desc", "limit": "800"})
-    if not items:
-        return
-    trends = active_trends()
-    known = {t["id"] for t in trends}
-    groups = ai.cluster(items, trends, model)
-    for g in groups:
-        idx = [i for i in g["item_indexes"] if 0 <= i < len(items)]
-        if not idx:
-            continue
-        tid = g["existing_trend_id"] if g["existing_trend_id"] in known else None
-        if not tid:
-            slug = slugify(g["name"])
-            existing = db("GET", "trends", {"slug": f"eq.{slug}", "select": "id"})
-            tid = existing[0]["id"] if existing else db("POST", "trends", body={
-                "name": g["name"], "slug": slug, "category": g["category"], "keywords": g["keywords"]})[0]["id"]
-            known.add(tid)
-        db("PATCH", "items", {"id": f"in.({','.join(str(items[i]['id']) for i in idx)})"}, {"trend_id": tid}, prefer="return=minimal")
-        db("PATCH", "trends", {"id": f"eq.{tid}", "status": "eq.dead"}, {"status": "candidate"}, prefer="return=minimal")  # revived
-    db("PATCH", "items", {"id": f"in.({','.join(str(i['id']) for i in items)})"}, {"clustered": True}, prefer="return=minimal")
-    log(f"clustered {len(items)} items into {len(groups)} groups")
 
 
 # ---------------- per-trend measurement ----------------
@@ -146,7 +112,7 @@ def priority(m):
     return len(m["platforms"]) * 2 + math.log10(m["engagement"] + 1)
 
 
-def worth_analyzing(t, m, settings):
+def worth_analyzing(t, m):
     if t["status"] == "dead":
         return False
     if not t["analyzed_at"]:
@@ -158,9 +124,9 @@ def worth_analyzing(t, m, settings):
 
 
 # ---------------- scoring + saving ----------------
-def finalize(t, m, rep, roblox, settings):
-    """Combine measured data and AI judgment into stored scores."""
-    trend_upd, sc = {}, {}
+def finalize(t, m, roblox):
+    """Combine measured data and the analyst's report (if any) into stored scores."""
+    rep, trend_upd, sc = t.get("report"), {}, {}
     # breakout date: measured Wikipedia spike > AI verified > AI estimate > our first detection
     wb = score.wiki_breakout(m["wiki"])
     if wb:
@@ -183,7 +149,6 @@ def finalize(t, m, rep, roblox, settings):
     snaps = [(datetime.fromisoformat(s["taken_at"]), s["engagement"]) for s in m["snaps"]] + [(utcnow(), m["engagement"])]
     mv, ratio, signals = score.momentum(snaps, m["wiki"])
     sc["momentum"] = dict(value=mv, kind="measured", reason="; ".join(signals))
-    rep = rep or t.get("report")
     if rep:
         for k, v in rep["scores"].items():
             sc[k] = dict(value=score.clamp(v["value"]), reason=v["reason"], kind="AI judgment")
@@ -208,10 +173,12 @@ def finalize(t, m, rep, roblox, settings):
         trend_upd["thumbnail"] = best["thumbnail"]
     if roblox is not None:
         trend_upd["competition"] = roblox
-    if rep and rep is not t.get("report"):
-        trend_upd.update(report=rep, summary=rep["summary"], category=rep["category"], analyzed_at=iso(utcnow()))
-        if rep["wikipedia_title"] and not t.get("wiki_title") and src.wiki_daily(rep["wikipedia_title"], 15):
-            trend_upd["wiki_title"] = rep["wikipedia_title"]  # only if the article really exists
+    if rep and rep.get("wikipedia_title") and not t.get("wiki_title") and src.wiki_daily(rep["wikipedia_title"], 15):
+        trend_upd["wiki_title"] = rep["wikipedia_title"]  # only if the article really exists
+    # queue for the analyst session, with the measured evidence it should cite
+    need = status != "dead" and worth_analyzing(t, m)
+    trend_upd.update(needs_analysis=need, evidence=evidence_text(t, m) if need else None,
+                     priority=round(priority(m) + (100 if t["status"] == "requested" else 0), 2))
     db("PATCH", "trends", {"id": f"eq.{t['id']}"}, trend_upd, prefer="return=minimal")
     db("POST", "trend_snapshots", body={
         "trend_id": t["id"], "mentions": len(m["items"]), "engagement": m["engagement"], "platforms": len(m["platforms"]),
@@ -257,24 +224,16 @@ def alert(t, cfg, prev_status):
 
 
 # ---------------- dashboard requests ----------------
-def handle_requests(model):
-    for rq in db("GET", "requests", {"status": "eq.queued", "order": "created_at.asc", "limit": "5"}):
+def handle_requests():
+    for rq in db("GET", "requests", {"status": "eq.queued", "kind": "eq.investigate", "order": "created_at.asc", "limit": "20"}):
         try:
-            if rq["kind"] == "investigate":
-                slug = slugify(rq["query"])
-                ex = db("GET", "trends", {"slug": f"eq.{slug}", "select": "id"})
-                if ex:
-                    db("PATCH", "trends", {"id": f"eq.{ex[0]['id']}"}, {"analyzed_at": None, "status": "requested"}, prefer="return=minimal")
-                else:
-                    db("POST", "trends", body={"name": rq["query"], "slug": slug, "keywords": [rq["query"]], "status": "requested"})
-                result = "queued for analysis in this scan"
+            slug = slugify(rq["query"])
+            ex = db("GET", "trends", {"slug": f"eq.{slug}", "select": "id"})
+            if ex:
+                db("PATCH", "trends", {"id": f"eq.{ex[0]['id']}"}, {"analyzed_at": None, "status": "requested"}, prefer="return=minimal")
             else:
-                t = db("GET", "trends", {"id": f"eq.{rq['trend_id']}", "select": "*"})[0]
-                rep = t["report"]
-                rep["extra_concepts"] = rep.get("extra_concepts", []) + ai.more_concepts(
-                    t["name"], t["summary"] or "", [c["title"] for c in rep["concepts"] + rep.get("extra_concepts", [])], model)
-                db("PATCH", "trends", {"id": f"eq.{t['id']}"}, {"report": rep}, prefer="return=minimal")
-                result = "3 new concepts added"
+                db("POST", "trends", body={"name": rq["query"], "slug": slug, "keywords": [rq["query"]], "status": "requested"})
+            result = "measured; full report at the next analyst session"
             db("PATCH", "requests", {"id": f"eq.{rq['id']}"}, {"status": "done", "result": result}, prefer="return=minimal")
         except Exception as e:
             db("PATCH", "requests", {"id": f"eq.{rq['id']}"}, {"status": "failed", "result": str(e)[:300]}, prefer="return=minimal")
@@ -282,57 +241,38 @@ def handle_requests(model):
 
 # ---------------- main ----------------
 def main():
-    if not KEY or not os.getenv("ANTHROPIC_API_KEY"):
-        sys.exit("Set SUPABASE_URL, SUPABASE_SERVICE_KEY and ANTHROPIC_API_KEY (see README).")
+    if not KEY:
+        sys.exit("Set SUPABASE_URL and SUPABASE_SERVICE_KEY (see README).")
     settings = load_settings()
-    model, budget = settings["ai"]["model"], float(settings["ai"]["daily_budget_usd"])
-    before = spent_today()
-    over = lambda: before + ai.spent >= budget
-    try:
-        handle_requests(model)
-        collect(settings)
-        if not over():
-            cluster(model)
-        trends = [t for t in active_trends() if t["status"] != "dead"]
-        measured = []
-        for t in trends:
-            m = measure(t)
-            newest = max((i["last_seen"] for i in m["items"]), default=None)
-            if newest and newest < iso(utcnow() - timedelta(days=21)):  # nothing new for 3 weeks: retire
-                db("PATCH", "trends", {"id": f"eq.{t['id']}"}, {"status": "dead"}, prefer="return=minimal")
-                continue
-            if m["items"] or t["status"] == "requested":
-                measured.append((priority(m) + (100 if t["status"] == "requested" else 0), t, m))
-        measured.sort(key=lambda x: -x[0])
-        # cross-platform spread + Roblox checks for the top trends only (API quotas)
-        analyses = 0
-        for rank, (_, t, m) in enumerate(measured):
-            roblox, rep = None, None
-            if rank < 25:
-                if rank < 8:
-                    track_spread(t)
-                    m = measure(t)
-                try:
-                    roblox = src.roblox_games(t["keywords"] or [t["name"]])
-                except Exception as e:
-                    log(f"  roblox search failed for {t['name']}: {e}")
-            if analyses < settings["ai"]["max_analyses_per_run"] and worth_analyzing(t, m, settings) and not over():
-                log(f"analyzing: {t['name']}")
-                try:
-                    rep = ai.report(t["name"], t["keywords"] or [t["name"]], evidence_text(t, m), roblox, model)
-                    analyses += 1
-                except Exception as e:
-                    log(f"  analysis failed: {e}")
-            prev = t["status"]
-            t = finalize(t, m, rep, roblox, settings)
-            if t.get("report"):
-                alert(t, settings["alerts"], prev)
-    except Exception:
-        traceback.print_exc()
-        raise
-    finally:
-        record_spend(before)
-        log(f"AI spend this run: ${ai.spent:.2f} (today ${before + ai.spent:.2f} / ${budget})")
+    handle_requests()
+    collect(settings)
+    measured = []
+    for t in active_trends():
+        m = measure(t)
+        newest = max((i["last_seen"] for i in m["items"]), default=None)
+        if newest and newest < iso(utcnow() - timedelta(days=21)):  # nothing new for 3 weeks: retire
+            db("PATCH", "trends", {"id": f"eq.{t['id']}"}, {"status": "dead", "needs_analysis": False}, prefer="return=minimal")
+            continue
+        if m["items"] or t["status"] == "requested":
+            measured.append((priority(m) + (100 if t["status"] == "requested" else 0), t, m))
+    measured.sort(key=lambda x: -x[0])
+    # cross-platform spread + Roblox checks for the top trends only (API quotas)
+    for rank, (_, t, m) in enumerate(measured):
+        roblox = None
+        if rank < 25:
+            if rank < 8:
+                track_spread(t)
+                m = measure(t)
+            try:
+                roblox = src.roblox_games(t["keywords"] or [t["name"]])
+            except Exception as e:
+                log(f"  roblox search failed for {t['name']}: {e}")
+        prev = t["status"]
+        t = finalize(t, m, roblox)
+        if t.get("report"):
+            alert(t, settings["alerts"], prev)
+    unclustered = db("GET", "items", {"select": "id", "clustered": "is.false", "limit": "1000"})
+    log(f"done: {len(measured)} trends measured; {len(unclustered)} new items waiting for grouping by the analyst session")
 
 
 if __name__ == "__main__":

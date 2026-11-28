@@ -94,7 +94,7 @@ const sv = (t, k) => t.scores?.[k]?.value ?? null;
 const arrow = {accelerating:"▲", stable:"▶", declining:"▼", new:"●"};
 const toast = msg => { const el = document.createElement("div"); el.className = "toast"; el.textContent = msg; document.body.append(el); setTimeout(() => el.remove(), 3500); };
 
-let S = {trends: [], runs: [], settings: {}, spend: 0, tab: "top", q: "", f: {}};
+let S = {trends: [], runs: [], settings: {}, analyst: null, tab: "top", q: "", f: {}};
 
 // ---------- auth ----------
 async function boot() {
@@ -121,12 +121,11 @@ async function load() {
     sb.from("trends").select("*").neq("status", "dead").order("opportunity_score", {ascending: false, nullsFirst: false}).limit(500),
     sb.from("source_runs").select("*").order("ran_at", {ascending: false}).limit(60),
     sb.from("settings").select("*"),
-    sb.from("ai_spend").select("*").eq("day", new Date().toISOString().slice(0, 10)),
+    sb.from("analyst_runs").select("*").order("ran_at", {ascending: false}).limit(1),
   ]);
   if (tr.error) { $("#app").innerHTML = `<div class="login"><h3>No access</h3><p class="meta">${esc(tr.error.message)}</p><p class="meta">Make sure your email is in the <code>allowed_users</code> table (see README).</p><button class="btn" onclick="sb.auth.signOut()">Sign out</button></div>`; return; }
-  S.trends = tr.data; S.runs = runs.data || []; S.spend = sp.data?.[0]?.usd || 0;
+  S.trends = tr.data; S.runs = runs.data || []; S.analyst = sp.data?.[0] || null;
   S.settings = Object.fromEntries((st.data || []).map(r => [r.key, r.value]));
-  if (!S.trends.length && !S.runs.length) {} // first run not yet happened - shown in empty state
   render();
   const m = location.hash.match(/trend=(\d+)/); if (m) openTrend(+m[1]);
 }
@@ -166,20 +165,19 @@ function opts(values, sel) { return `<option value="">Any</option>` + [...new Se
 function render() {
   const lastBy = {}; for (const r of S.runs) if (!lastBy[r.source]) lastBy[r.source] = r;
   const lastScan = S.runs[0]?.ran_at;
-  const budget = S.settings.ai?.daily_budget_usd;
   const list = filtered();
   const counts = Object.fromEntries(Object.entries(TABS).map(([k, v]) => [k, v.pick(S.trends.filter(t => t.status !== "saturated" || k === "sat")).length]));
   $("#app").innerHTML = `
   <header><div class="bar">
     <div class="logo">🎯 <span>Meme Hunter</span></div>
-    <span class="meta hide-sm">Last scan ${ago(lastScan)} · AI spend today $${(+S.spend).toFixed(2)}${budget ? " / $" + budget : ""}</span>
+    <span class="meta hide-sm" title="${esc(S.analyst?.note || "")}">Last scan ${ago(lastScan)} · Last analysis ${ago(S.analyst?.ran_at)}</span>
     <div class="spacer"></div>
     <div class="health" title="Status of each data source on its latest scan">${Object.values(lastBy).map(r => `<span class="chip ${r.ok ? "ok" : "no"}" title="${esc(r.note || r.items + " items")} · ${ago(r.ran_at)}">${esc(r.source)}</span>`).join("")}</div>
     <button class="btn" id="setBtn">Settings</button><button class="btn" onclick="sb.auth.signOut()">Sign out</button>
   </div></header>
   <main>
     <div class="search"><input id="q" placeholder="Search memes, or type a new one to investigate…" value="${esc(S.q)}" aria-label="Search">
-      <button class="btn primary" id="hunt" title="Queue a full investigation of this meme on the next scan">Investigate</button></div>
+      <button class="btn primary" id="hunt" title="Queue a full investigation: measured on the next scan, report at the next analyst session">Investigate</button></div>
     <div class="tabs" role="tablist">${Object.entries(TABS).map(([k, v]) => `<button class="tab ${k === S.tab ? "on" : ""}" data-tab="${k}" title="${v.hint}">${v.label} <small>${counts[k]}</small></button>`).join("")}</div>
     <div class="filters">
       <label>Discovered since<input type="date" data-f="since" value="${S.f.since || ""}"></label>
@@ -192,7 +190,7 @@ function render() {
       <label>Category<select data-f="cat">${opts(S.trends.map(t => t.category), S.f.cat)}</select></label>
     </div>
     ${list.length ? `<div class="grid">${list.map(card).join("")}</div>` : `<div class="empty">${S.trends.length ? "No trends match these filters." :
-      lastScan ? "Scans are running but nothing has been grouped into trends yet. Check source status chips above." :
+      lastScan ? "Scans are collecting data. Trends appear after the next analyst session groups them (twice a day)." :
       "No scans yet. Run the <b>Meme Hunter scan</b> workflow on GitHub (Actions tab) or wait for the next scheduled run."}</div>`}
   </main>`;
   document.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => { S.tab = b.dataset.tab; render(); });
@@ -202,7 +200,7 @@ function render() {
   $("#hunt").onclick = async () => {
     if (!S.q.trim()) return toast("Type a meme name first");
     const {error} = await sb.from("requests").insert({kind: "investigate", query: S.q.trim()});
-    toast(error ? error.message : `Queued "${S.q.trim()}" - it will be investigated on the next scan.`);
+    toast(error ? error.message : `Queued "${S.q.trim()}" - full report at the next analyst session.`);
   };
   $("#setBtn").onclick = openSettings;
 }
@@ -289,7 +287,7 @@ async function openTrend(id) {
     <div class="concepts">${concepts.map(c => `<div class="concept ${c.title === r.recommended?.title ? "rec" : ""}"><h4>${esc(c.title)}</h4><dl>
       ${[["Core loop", "core_loop"], ["Objective", "objective"], ["Progression", "progression"], ["Multiplayer", "multiplayer"], ["Unique mechanics", "unique_mechanics"], ["Replayability", "replayability"], ["Monetization", "monetization"], ["Why players want it", "why_play"], ["Viral content", "viral_content"]]
         .map(([l, k]) => `<dt>${l}</dt><dd>${esc(c[k])}</dd>`).join("")}</dl></div>`).join("")}</div>
-    <p style="margin-top:12px"><button class="btn" id="moreC">Generate 3 more concepts</button> <span class="meta">runs on the next scan</span></p></section>` : ""}
+    <p style="margin-top:12px"><button class="btn" id="moreC">Generate 3 more concepts</button> <span class="meta">written at the next analyst session</span></p></section>` : ""}
   ${r.mechanics ? `<section><div class="facts"><div><h3>Gameplay mechanics</h3>${list(r.mechanics)}</div><div><h3>Monetization</h3>${list(r.monetization)}</div><div><h3>Risks / why it could fail</h3>${list(r.risks)}</div></div></section>` : ""}
   <section><h3>Sources</h3>${(r.sources || []).length ? `<ul class="clean">${r.sources.map(s => `<li><a href="${safeUrl(s.url)}" target="_blank" rel="noopener">${esc(s.title || s.url)}</a></li>`).join("")}</ul>` : `<p class="meta">Evidence links above.</p>`}
     <p class="meta">Labels: <span class="kind m">measured</span> = collected from the platform · <span class="kind e">AI estimate</span> = inferred · <span class="kind a">AI</span> = judgment by Claude based on the cited evidence.</p></section></div>`;
@@ -297,22 +295,21 @@ async function openTrend(id) {
   const close = () => { dlg.close(); dlg.remove(); history.replaceState(null, "", location.pathname); };
   dlg.querySelector(".close").onclick = close; dlg.onclick = e => { if (e.target === dlg) close(); }; dlg.oncancel = e => { e.preventDefault(); close(); };
   const mc = dlg.querySelector("#moreC");
-  if (mc) mc.onclick = async () => { const {error} = await sb.from("requests").insert({kind: "concepts", trend_id: id}); toast(error ? error.message : "Queued - new concepts arrive after the next scan."); };
+  if (mc) mc.onclick = async () => { const {error} = await sb.from("requests").insert({kind: "concepts", trend_id: id}); toast(error ? error.message : "Queued - new concepts arrive at the next analyst session."); };
 }
 
 // ---------- settings ----------
 function openSettings() {
-  const a = S.settings.alerts || {}, ai = S.settings.ai || {};
+  const a = S.settings.alerts || {}, an = S.settings.analyst || {};
   const dlg = document.createElement("dialog");
   dlg.innerHTML = `<div class="sheet"><button class="btn close" aria-label="Close">✕</button><section><h3>Discord alerts</h3><div class="form">
     <label>Alerts on<select id="s_en"><option value="1" ${a.enabled !== false ? "selected" : ""}>On</option><option value="0" ${a.enabled === false ? "selected" : ""}>Off</option></select></label>
     <label>Min opportunity score<input type="number" id="s_min" value="${a.min_score ?? 80}" min="0" max="100"></label>
     <label>Max days since breakout<input type="number" id="s_days" value="${a.max_days_since_breakout ?? 14}" min="0"></label>
     <label>Max competition level<select id="s_comp">${["low", "medium", "high"].map(v => `<option ${v === a.max_competition_level ? "selected" : ""}>${v}</option>`).join("")}</select></label></div></section>
-  <section><h3>AI analysis</h3><div class="form">
-    <label>Model<select id="s_model">${["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"].map(v => `<option ${v === ai.model ? "selected" : ""}>${v}</option>`).join("")}</select></label>
-    <label>Daily budget (USD)<input type="number" id="s_budget" step="0.5" min="0" value="${ai.daily_budget_usd ?? 3}"></label>
-    <label>Max deep reports per scan<input type="number" id="s_max" min="0" value="${ai.max_analyses_per_run ?? 6}"></label></div></section>
+  <section><h3>Analysis (runs twice a day on your Claude plan)</h3><div class="form">
+    <label>Max reports per analyst session<input type="number" id="s_max" min="0" max="20" value="${an.max_reports_per_session ?? 6}"></label></div>
+    <p class="meta">More reports per session give better coverage but use more of your Claude plan's usage.</p></section>
   <section><h3>Sources</h3><div class="form">
     <label style="grid-column:1/-1">Subreddits (comma separated)<textarea id="s_subs" rows="2">${esc((S.settings.reddit_subs || []).join(", "))}</textarea></label>
     <label style="grid-column:1/-1">YouTube discovery searches (comma separated; each costs 100 of 10,000 daily quota)<textarea id="s_yt" rows="2">${esc((S.settings.youtube_queries || []).join(", "))}</textarea></label></div>
@@ -323,7 +320,7 @@ function openSettings() {
   const split = s => s.split(",").map(x => x.trim()).filter(Boolean);
   dlg.querySelector("#save").onclick = async () => {
     const rows = {alerts: {enabled: $("#s_en").value === "1", min_score: +$("#s_min").value, max_days_since_breakout: +$("#s_days").value, max_competition_level: $("#s_comp").value},
-      ai: {model: $("#s_model").value, daily_budget_usd: +$("#s_budget").value, max_analyses_per_run: +$("#s_max").value},
+      analyst: {max_reports_per_session: +$("#s_max").value},
       reddit_subs: split($("#s_subs").value), youtube_queries: split($("#s_yt").value)};
     for (const [key, value] of Object.entries(rows)) { const {error} = await sb.from("settings").update({value}).eq("key", key); if (error) return toast(error.message); }
     Object.assign(S.settings, rows); toast("Saved - takes effect on the next scan."); close();

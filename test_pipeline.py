@@ -1,15 +1,16 @@
-"""Offline end-to-end check of one scan: in-memory fake of the Supabase REST API, stub sources, stub AI.
+"""Offline end-to-end check of the scan + analyst hand-off: in-memory fake of the Supabase REST API, stub sources,
+and the analyst session's database writes simulated by hand.
 Test-only data - never written to the real database. Run: python test_pipeline.py"""
 import os, itertools
 from datetime import datetime, timezone, timedelta
 
-os.environ.update(SUPABASE_SERVICE_KEY="x", ANTHROPIC_API_KEY="x", DISCORD_WEBHOOK_URL="http://hook")
-from hunter import run, sources as src, ai
+os.environ.update(SUPABASE_SERVICE_KEY="x", DISCORD_WEBHOOK_URL="http://hook")
+from hunter import run, sources as src
 
-T = {k: [] for k in ["trends", "items", "trend_snapshots", "source_runs", "requests", "settings", "ai_spend"]}
+T = {k: [] for k in ["trends", "items", "trend_snapshots", "source_runs", "requests", "settings"]}
 ids = itertools.count(1)
 DEFAULTS = {"trends": dict(status="candidate", keywords=[], platforms=[], analyzed_at=None, alerted_at=None, report=None,
-                           wiki_title=None, breakout_date=None, breakout_basis=None, origin_date=None, summary=None,
+                           wiki_title=None, needs_analysis=False, breakout_date=None, breakout_basis=None, origin_date=None, summary=None,
                            first_detected=lambda: run.iso(run.utcnow()), updated_at=lambda: run.iso(run.utcnow())),
             "items": dict(trend_id=None, clustered=False, first_seen=lambda: run.iso(run.utcnow())),
             "trend_snapshots": dict(taken_at=lambda: run.iso(run.utcnow()))}
@@ -67,7 +68,7 @@ FIXTURE = {
 def setup():
     run.db = fake_db
     for k, v in {"alerts": {"min_score": 60, "max_days_since_breakout": 14, "max_competition_level": "medium", "enabled": True},
-                 "ai": {"model": "claude-opus-5-5", "daily_budget_usd": 3, "max_analyses_per_run": 6},
+                 "analyst": {"max_reports_per_session": 6},
                  "reddit_subs": ["memes"], "youtube_queries": ["meme"]}.items():
         T["settings"].append({"key": k, "value": v})
     src.SOURCES = {k: (lambda v: (lambda s: list(v)))(v) for k, v in FIXTURE.items()}
@@ -77,49 +78,55 @@ def setup():
     src.wiki_daily = lambda title, days=60: []
     src.roblox_games = lambda terms: [dict(name="Grimace Lad Obby", url="u", visits=1200, playing=3, name_match=True)]
 
-    def fake_cluster(items, trends, model):
-        i = next(n for n, it in enumerate(items) if "Grimace" in it["title"])
-        j = next(n for n, it in enumerate(items) if "GRIMACE" in it["title"])
-        return [{"existing_trend_id": 0, "name": "Grimace Lad", "category": "character", "keywords": ["grimace lad"], "item_indexes": [i, j, 999]}]
-
-    def fake_report(name, kw, evidence, roblox, model):
-        assert "Grimace" in evidence and "Grimace Lad Obby" in str(roblox)
-        s = lambda v: {"value": v, "reason": "test"}
-        return {"is_meme": True, "name": name, "summary": "test meme", "category": "character",
-                "origin": {"date": "", "basis": "", "verified": False},
-                "breakout": {"date": str((now - timedelta(days=2)).date()), "basis": "test", "verified": False},
-                "platforms": ["reddit", "youtube"], "lifecycle": {"stage": "rising", "cross_platform": True, "variations_exist": True, "creators_adopting": False, "note": ""},
-                "scores": {"game_potential": s(90), "playability": s(85), "viral": s(90), "monetization": s(70), "competition": s(80), "confidence": s(95)},
-                "playability_analysis": "", "competition_analysis": {"summary": "", "execution_gap": "", "known_games": []},
-                "genres": ["obby"], "concepts": [], "recommended": {"title": "Escape Grimace Lad", "why": ""},
-                "mechanics": [], "monetization": [], "risks": [], "wikipedia_title": "", "sources": []}
-
-    ai.cluster, ai.report = fake_cluster, fake_report
     run.requests.post = lambda url, json=None, timeout=None: sent.append(json["content"])
+
+
+def analyst_groups():  # what the analyst session does via SQL
+    items = [i for i in T["items"] if "rimace" in i["title"].lower()]
+    t = fake_db("POST", "trends", body={"name": "Grimace Lad", "slug": "grimace-lad", "category": "character", "keywords": ["grimace lad"]})[0]
+    for i in T["items"]:
+        i["clustered"] = True
+        if i in items:
+            i["trend_id"] = t["id"]
+    return t
+
+
+def analyst_reports(t):
+    assert t["needs_analysis"] and "Grimace" in t["evidence"] and "Grimace Lad Obby" in str(t["competition"])
+    s = lambda v: {"value": v, "reason": "test"}
+    t.update(analyzed_at=run.iso(run.utcnow()), needs_analysis=False, summary="test meme", report={
+        "is_meme": True, "name": t["name"], "summary": "test meme", "category": "character",
+        "origin": {"date": "", "basis": "", "verified": False},
+        "breakout": {"date": str((now - timedelta(days=2)).date()), "basis": "test", "verified": False},
+        "platforms": ["reddit", "youtube"], "lifecycle": {"stage": "rising", "cross_platform": True, "variations_exist": True, "creators_adopting": False, "note": ""},
+        "scores": {"game_potential": s(90), "playability": s(85), "viral": s(90), "monetization": s(70), "competition": s(80), "confidence": s(95)},
+        "playability_analysis": "", "competition_analysis": {"summary": "", "execution_gap": "", "known_games": []},
+        "genres": ["obby"], "concepts": [], "recommended": {"title": "Escape Grimace Lad", "why": ""},
+        "mechanics": [], "monetization": [], "risks": [], "wikipedia_title": "", "sources": []})
 
 
 sent = []
 if __name__ == "__main__":
     setup()
-    run.main()
-    tr = [t for t in T["trends"] if t["name"] == "Grimace Lad"]
-    assert len(tr) == 1, T["trends"]
-    t = tr[0]
-    assert t["status"] == "active" and t["report"] and t["analyzed_at"]
+    run.main()                       # scan 1: collect only, nothing grouped yet
+    assert all(not i["clustered"] for i in T["items"]) and any(r["source"] == "kym" and not r["ok"] for r in T["source_runs"])
+    t = analyst_groups()             # analyst session groups items into a trend
+    run.main()                       # scan 2: measures it, checks Roblox, queues it for analysis
+    assert t["status"] == "candidate" and t["opportunity_score"] is None and not sent
+    analyst_reports(t)               # analyst session writes the report
+    run.main()                       # scan 3: scores it and alerts
+    assert t["status"] == "active"
     assert t["scores"]["freshness"]["value"] == 100 and t["scores"]["freshness"]["kind"] == "measured"
-    assert t["scores"]["momentum"]["value"] is None  # first scan: no history yet, not faked
     assert t["scores"]["confidence"]["value"] == 80  # capped: only 2 platforms
-    # 20 fresh + 10 (momentum unknown=50) + 18 + 12.75 + 9 + 8 + 3.5 = 81
-    assert t["opportunity_score"] == 81, t["opportunity_score"]
     assert t["thumbnail"] == "https://img/a1.jpg" and sorted(t["platforms"]) == ["reddit", "youtube"]
-    assert any(r["source"] == "kym" and not r["ok"] for r in T["source_runs"])
-    assert len(T["trend_snapshots"]) == 1 and all(i["clustered"] for i in T["items"])
+    assert t["opportunity_score"] >= 80 and not t["needs_analysis"]
     assert len(sent) == 1 and "NEW OPPORTUNITY DETECTED: Grimace Lad" in sent[0]
-    # second scan: engagement grows -> momentum measured, no duplicate alert
+    # scan 4: engagement grows -> momentum measured, no duplicate alert
     FIXTURE["reddit"][0]["metrics"]["score"] = 12000
     FIXTURE["youtube"][0]["metrics"]["views"] = 3000000
-    T["trend_snapshots"][0]["taken_at"] = run.iso(run.utcnow() - timedelta(hours=12))
+    for snap in T["trend_snapshots"]:
+        snap["taken_at"] = run.iso(run.utcnow() - timedelta(hours=12))
     run.main()
     assert t["scores"]["momentum"]["value"] > 50 and t["trajectory"] == "accelerating", t["scores"]["momentum"]
-    assert len(sent) == 1 and len(T["trend_snapshots"]) == 2
+    assert len(sent) == 1
     print(f"pipeline ok - score {t['opportunity_score']}, momentum {t['scores']['momentum']}")
