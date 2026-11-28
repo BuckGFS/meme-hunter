@@ -267,11 +267,11 @@ def main():
         if m["items"] or t["status"] == "requested":
             measured.append((priority(m) + (100 if t["status"] == "requested" else 0), t, m))
     measured.sort(key=lambda x: -x[0])
-    # cross-platform spread + Roblox checks for the top trends only (API quotas)
+    # cross-platform spread + Roblox checks for the top trends only (API quotas, rate limits)
     rb_ok, rb_err = 0, None
     for rank, (_, t, m) in enumerate(measured):
         roblox = None
-        if rank < 25:
+        if rank < 12:  # Roblox search rate-limits hard; check the top 12 trends per scan
             if rank < 8:
                 track_spread(t)
                 m = measure(t)

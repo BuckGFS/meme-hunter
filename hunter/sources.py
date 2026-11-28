@@ -280,9 +280,16 @@ def wiki_daily(title, days=60):
 def roblox_games(terms, limit=12):
     """Search Roblox for games matching any term; returns measured stats. `name_match` = term appears in name/desc."""
     uids = []
-    for term in terms[:3]:
-        r = get("https://apis.roblox.com/search-api/omni-search",
-                params=dict(searchQuery=term, pageType="all", sessionId=str(uuid.uuid4()))).json()
+    for term in terms[:2]:
+        params = dict(searchQuery=term, pageType="all", sessionId=str(uuid.uuid4()))
+        try:
+            r = get("https://apis.roblox.com/search-api/omni-search", params=params).json()
+        except requests.HTTPError as e:
+            if e.response.status_code != 429:
+                raise
+            time.sleep(20)  # Roblox rate limit: wait once, then retry
+            r = get("https://apis.roblox.com/search-api/omni-search", params=params).json()
+        time.sleep(3)
         for group in r.get("searchResults", []):
             for c in group.get("contents", []):
                 if c.get("universeId") and c["universeId"] not in uids:
