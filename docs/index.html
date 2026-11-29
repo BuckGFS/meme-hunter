@@ -110,8 +110,16 @@ function renderLogin() {
     <button class="btn primary">Email me a sign-in link</button></form><p id="lm" class="meta"></p></div>`;
   $("#lf").onsubmit = async e => {
     e.preventDefault();
+    const btn = $("#lf button");
+    if (btn.disabled) return;  // one request per click; Supabase allows one email per minute and a few per hour
+    btn.disabled = true; btn.textContent = "Sending…";
     const {error} = await sb.auth.signInWithOtp({email: $("#em").value, options: {emailRedirectTo: location.href.split("#")[0]}});
-    $("#lm").textContent = error ? "Error: " + error.message : "Check your inbox for the sign-in link.";
+    $("#lm").textContent = error ? "Error: " + error.message : "Sent! Check your inbox (and spam) for an email from Supabase and click the link.";
+    let wait = 60;
+    const tick = setInterval(() => {
+      btn.textContent = `You can resend in ${--wait}s`;
+      if (wait <= 0) { clearInterval(tick); btn.disabled = false; btn.textContent = "Email me a sign-in link"; }
+    }, 1000);
   };
 }
 
